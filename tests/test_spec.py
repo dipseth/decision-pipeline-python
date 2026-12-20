@@ -74,6 +74,43 @@ def test_a_nodes_version_carries_a_hash_of_its_body_so_an_edited_expression_is_a
     assert a.nodes["persist"].version == "1"
 
 
+async def test_tags_a_run_from_templates_over_the_input_and_drops_a_tag_whose_field_is_missing() -> None:
+    spec = base()
+    spec["tags"] = ["dish:{title}", "factor:{factor}", "cook:{cook.name}", "demo"]
+    pipeline = pipeline_from_spec(spec, registry, engine)
+    assert pipeline.tags(INPUT) == ["dish:pad thai", "factor:4", "demo"]
+    ports = t.test_ports()
+    await run_pipeline(pipeline, INPUT, ports)
+    assert ports.tracer.roots[0].tags == [
+        "pipeline:spec-demo",
+        "fact:demo",
+        "dish:pad thai",
+        "factor:4",
+        "demo",
+        "loud",
+        "route:loud",
+    ]
+
+
+async def test_a_rules_tags_are_earned_only_when_that_rule_decides_and_never_change_the_gates_version() -> None:
+    spec = base()
+    gate = spec["nodes"]["gate"]
+    gate["rules"][0]["tags"] = ["why:confident"]
+    gate["rules"][1]["tags"] = ["why:under", "asked-person"]
+    tagged = pipeline_from_spec(spec, registry, engine)
+    assert tagged.nodes["gate"].version == pipeline_from_spec(base(), registry, engine).nodes["gate"].version
+
+    loud = t.test_ports()
+    await run_pipeline(tagged, INPUT, loud)
+    assert loud.tracer.roots[0].tags == ["pipeline:spec-demo", "fact:demo", "why:confident", "loud", "route:loud"]
+    assert loud.tracer.span_("gate").metadata["tags"] == ["why:confident"]
+
+    gate["thresholds"] = {"p": 0.9}
+    plain = t.test_ports()
+    await run_pipeline(pipeline_from_spec(spec, registry, engine), INPUT, plain)
+    assert plain.tracer.roots[0].tags == ["pipeline:spec-demo", "fact:demo", "why:under", "asked-person", "plain", "route:plain"]
+
+
 async def test_args_that_miss_the_primitives_schema_fail_the_node_and_on_failure_decides() -> None:
     spec = base()
     loud = spec["nodes"]["loud"]

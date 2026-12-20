@@ -15,7 +15,7 @@ import dataclasses
 import inspect
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Mapping, Optional, Sequence, Union
+from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
 from ._compat import MISSING, error_message, iso_from_ms, maybe_await, now_ms
 from .bindings import resolve_inputs
@@ -114,6 +114,31 @@ class _NullTracer:
 
 
 NULL_TRACER = _NullTracer()
+
+
+def clean_tags(tags: Any) -> list[str]:
+    """Tags as a tracer can take them: strings only, trimmed, no blanks, no repeats.
+
+    Anything else is dropped rather than raised on: a tag is for the hand reader, and must never be
+    the reason a run failed.
+    """
+    if isinstance(tags, (str, bytes)) or not isinstance(tags, Iterable):
+        return []
+    out: list[str] = []
+    for tag in tags:
+        if not isinstance(tag, str):
+            continue
+        t = tag.strip()
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def gate_tags(result: Any) -> list[str]:
+    """The root-trace tags a gate verdict earned: its `tags` key (or attribute), cleaned."""
+    if isinstance(result, Mapping):
+        return clean_tags(result.get("tags"))
+    return clean_tags(getattr(result, "tags", None))
 
 
 def normalize_gate(result: Any) -> BranchTaken:
@@ -221,6 +246,11 @@ async def run_pipeline(
     input = pipeline.input.parse(raw_input)
     trigger = options.trigger or (pipeline.trigger[0] if pipeline.trigger else "on-demand")
     group = pipeline.group(input)
+    # Declared tags are for the hand reader: a `tags(input)` that raises loses the tags, never the run.
+    try:
+        declared_tags = clean_tags(pipeline.tags(input)) if pipeline.tags is not None else []
+    except Exception:
+        declared_tags = []
 
     # --- 1. Scope, before node 0. The pipeline never reads a user id.
     feature_nodes = [nid for nid, n in pipeline.nodes.items() if isinstance(n, DecideNode) and n.accepts_features is True]
@@ -555,6 +585,8 @@ async def run_pipeline(
                     _entry.cost_reported = result.cost_usd is not None
                     _entry.cost_usd = result.cost_usd or 0
                     cost_usd += _entry.cost_usd
+                    for tag in clean_tags(result.tags):
+                        earn(tag)
                     fixed = split_probe_distributions(distributions).fixed
                     decide_distributions.append({"node_id": _nid, "distributions": fixed})
                     fixed_boxes = {k: v for k, v in boxes.items() if k in fixed}
@@ -622,13 +654,15 @@ async def run_pipeline(
                     _entry.cost_reported = result.cost_usd is not None
                     _entry.cost_usd = result.cost_usd or 0
                     cost_usd += _entry.cost_usd
-                    for tag in result.tags or []:
+                    for tag in clean_tags(result.tags):
                         earn(tag)
                     finish(result.value, span)
                     return
 
                 if isinstance(_n, GateNode):
-                    gate = normalize_gate(await in_time(_n.run(_args)))
+                    verdict = await in_time(_n.run(_args))
+                    gate = normalize_gate(verdict)
+                    earned_here = gate_tags(verdict)
                     if gate.branch not in _n.branches:
                         raise UnknownBranchError(_nid, gate.branch, _n.branches)
                     branches[_nid] = gate.branch
@@ -639,9 +673,14 @@ async def run_pipeline(
                     _entry.thresholds = _thresholds
                     if gate.confidence is not None:
                         last_gate_confidence = gate.confidence
+                    for tag in earned_here:
+                        earn(tag)
                     meta: dict[str, Any] = {"gate": _nid, "branch": gate.branch}
                     if gate.reason is not None:
                         meta["branch_reason"] = gate.reason
+                    # Beside the verdict that earned them, so the gate's own span says why.
+                    if earned_here:
+                        meta["tags"] = earned_here
                     meta["thresholds"] = _thresholds
                     span.set_metadata(meta)
                     # A gate routes; it does not transform. Downstream sees what came in.
@@ -858,13 +897,17 @@ async def run_pipeline(
             input=input,
             group=group,
             # Arms as TAGS, not only metadata: a tracer filters and compares on tags.
-            tags=[
-                f"pipeline:{pipeline.id}",
-                f"fact:{pipeline.fact}",
-                *(f"arm:{eid}={arm}" for eid, arm in arms.items()),
-                *([] if writes_fact else ["shadow"]),
-                *(options.tags or []),
-            ],
+            tags=clean_tags(
+                [
+                    f"pipeline:{pipeline.id}",
+                    f"fact:{pipeline.fact}",
+                    *(f"arm:{eid}={arm}" for eid, arm in arms.items()),
+                    *([] if writes_fact else ["shadow"]),
+                    # What the manifest says about this input, then what the host knows.
+                    *declared_tags,
+                    *(options.tags or []),
+                ]
+            ),
             user_id=ctx.ids.get("user"),
             metadata={
                 "pipeline": pipeline.id,

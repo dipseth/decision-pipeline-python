@@ -32,7 +32,7 @@ from typing import Annotated, Any, Callable, Literal, Mapping, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, TypeAdapter, ValidationError
 
-from ._compat import SchemaError, as_schema, maybe_await, pydantic_problems, to_plain
+from ._compat import SchemaError, as_schema, js_number, maybe_await, pydantic_problems, to_plain
 from .define import DecisionPipeline, EvalSpec, Overridable, PipelineSpec, Precedence, define_pipeline
 from .errors import PipelineContractError
 from .expressions import CompiledExpression, ExpressionEngine
@@ -281,6 +281,10 @@ class GateRuleSpec(_Strict):
     branch: str = Field(min_length=1)
     reason: Optional[str] = Field(default=None, min_length=1)
     confidence: Optional[str] = Field(default=None, min_length=1)
+    #: Root-trace tags a run earns when THIS rule decides: a slug for why, e.g. `why:thin-precedent`.
+    #: Plain strings, not expressions, and not part of the node's version hash: a tag changes what a
+    #: reader can filter on, never what the gate does.
+    tags: Optional[list[Annotated[str, Field(min_length=1)]]] = None
 
 
 class GateSpec(_Common):
@@ -350,6 +354,9 @@ class PipelineSpecModel(_Strict):
     trigger: list[TriggerLiteral] = Field(min_length=1)
     #: Template over the input — the grouping key.
     group: str = Field(min_length=1)
+    #: Root-trace tags, each a template over the input: `kind:{kind}`. A tag whose placeholder has
+    #: no value is dropped, so an optional field never leaves a bare `reach:` behind.
+    tags: Optional[list[Annotated[str, Field(min_length=1)]]] = None
     result: Union[str, list[str]]
     decided_by: Optional[RankLiteral] = Field(default=None, alias="decidedBy")
     eval: EvalSchema
@@ -413,12 +420,56 @@ def compile_template(src: str) -> Callable[[Any], str]:
     return render
 
 
+def _tag_str(v: Any) -> str:
+    """A placeholder's value as JS `String(v)` writes it, so one spec tags alike in both languages."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return js_number(v)
+    return str(v)
+
+
+def compile_tag_template(src: str) -> Callable[[Any], Optional[str]]:
+    """A tag template: the tag, or None when any placeholder in it had no value.
+
+    `group` keeps the empty string (a key must always exist); a tag is dropped.
+    """
+
+    def render(value: Any) -> Optional[str]:
+        missing = False
+
+        def sub(m: "re.Match[str]") -> str:
+            nonlocal missing
+            v = value
+            for seg in m.group(1).split("."):
+                v = _get(v, seg)
+            if v is None or v == "":
+                missing = True
+            return "" if v is None else _tag_str(v)
+
+        tag = PLACEHOLDER_RE.sub(sub, src)
+        return None if missing else tag
+
+    return render
+
+
 _BODY_KEYS = ["inputs", "call", "args", "expr", "rules", "assert", "fallback"]
+
+
+def _without_tags(rule: Any) -> Any:
+    """A gate rule as it is hashed: its tags are for the reader, so they are left out."""
+    if not isinstance(rule, Mapping) or "tags" not in rule:
+        return rule
+    return {k: v for k, v in rule.items() if k != "tags"}
 
 
 def _body_of(n: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     """Everything that changes what a node DOES, for its version hash."""
-    body = {k: n[k] for k in _BODY_KEYS if n.get(k) is not None}
+    body = {
+        k: ([_without_tags(r) for r in n[k]] if k == "rules" and isinstance(n[k], list) else n[k])
+        for k in _BODY_KEYS
+        if n.get(k) is not None
+    }
     return body or None
 
 
@@ -634,6 +685,7 @@ def compile_pipeline_spec(json: Any, registry: SpecRegistry, engine: ExpressionE
                         "when": None if r.when is None else compile_expr(f"{where}.rules[{i}].when", r.when, readable),
                         "reason": None if r.reason is None else compile_expr(f"{where}.rules[{i}].reason", r.reason, readable),
                         "confidence": None if r.confidence is None else compile_expr(f"{where}.rules[{i}].confidence", r.confidence, readable),
+                        "tags": list(r.tags or []),
                     }
                     for i, r in enumerate(rules)
                 ]
@@ -652,6 +704,8 @@ def compile_pipeline_spec(json: Any, registry: SpecRegistry, engine: ExpressionE
                                 out["reason"] = str(reason)
                             if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
                                 out["confidence"] = confidence
+                            if r["tags"]:
+                                out["tags"] = r["tags"]
                             return out
                         # Unreachable once the catch-all rule is checked; kept for a spec compiled with problems ignored.
                         raise Exception(f"{nid}: no gate rule matched")
@@ -716,6 +770,7 @@ def compile_pipeline_spec(json: Any, registry: SpecRegistry, engine: ExpressionE
         return CompileResult(pipeline=None, problems=problems)
 
     group = compile_template(spec.group)
+    tag_templates = [compile_tag_template(t) for t in (spec.tags or [])]
     from .experiments import experiment_spec_from_dict
 
     manifest = PipelineSpec(
@@ -725,6 +780,7 @@ def compile_pipeline_spec(json: Any, registry: SpecRegistry, engine: ExpressionE
         output=output_schema,
         trigger=list(spec.trigger),
         group=group,
+        tags=(lambda i: [t for t in (render(i) for render in tag_templates) if t is not None]) if tag_templates else None,
         nodes=nodes,
         edges=[_edge(e) for e in spec.edges],
         feedback=[_feedback(f) for f in spec.feedback],
