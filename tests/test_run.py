@@ -184,6 +184,63 @@ async def test_takes_host_tags_from_the_caller_for_what_the_manifest_cannot_know
         assert tag in tags
 
 
+async def test_takes_the_manifests_own_tags_over_the_input_cleaned_before_the_hosts():
+    ports = direct_ports()
+    pipeline = dataclasses.replace(
+        build_scale_pipeline(),
+        tags=lambda i: [f"factor:{i.factor:g}", "  padded  ", "", "pipeline:scale", 7],
+    )
+    await run_pipeline(pipeline, INPUT, ports, tags=["prod"])
+    assert ports.tracer.roots[0].tags == [
+        "pipeline:scale",
+        "fact:scaled_recipe",
+        "factor:2",
+        "padded",
+        "prod",
+        "direct",
+        "route:direct",
+    ]
+
+
+async def test_a_tags_that_throws_costs_the_run_its_tags_never_the_run():
+    ports = direct_ports()
+
+    def broken(_input):
+        raise RuntimeError("no such field")
+
+    run = await run_pipeline(dataclasses.replace(build_scale_pipeline(), tags=broken), INPUT, ports)
+    assert run.route == "direct"
+    assert ports.tracer.roots[0].tags == ["pipeline:scale", "fact:scaled_recipe", "direct", "route:direct"]
+
+
+async def test_a_gate_verdict_and_a_decide_result_earn_tags_and_the_gates_span_keeps_its_own():
+    ports = t.test_ports(
+        **{
+            **DIRECT_PORTS_INPUT,
+            "decide": {"classify": {"distributions": confident_distributions(2), "costUsd": 0.0002, "tags": ["judge:jev"]}},
+        }
+    )
+    base = build_scale_pipeline()
+    gate = base.nodes["gate"]
+
+    def tagged(args):
+        verdict = gate.run(args)
+        return {**({"branch": verdict} if isinstance(verdict, str) else verdict), "tags": ["why:confident", "decided-alone"]}
+
+    pipeline = dataclasses.replace(base, nodes={**base.nodes, "gate": dataclasses.replace(gate, run=tagged)})
+    await run_pipeline(pipeline, INPUT, ports)
+    assert ports.tracer.roots[0].tags == [
+        "pipeline:scale",
+        "fact:scaled_recipe",
+        "judge:jev",
+        "why:confident",
+        "decided-alone",
+        "direct",
+        "route:direct",
+    ]
+    assert ports.tracer.span_("gate").metadata["tags"] == ["why:confident", "decided-alone"]
+
+
 async def test_keeps_one_durable_run_key_across_attempts_with_a_new_trace_id_each_time():
     first = await run_pipeline(
         build_scale_pipeline(), INPUT, t.test_ports(**DIRECT_PORTS_INPUT, trace_id="trace-attempt-1"), run_key="scale:abc123"

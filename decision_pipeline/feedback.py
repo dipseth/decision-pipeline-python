@@ -172,7 +172,8 @@ async def submit_feedback(
             warnings.append("no `queue` port supplied — nothing was enqueued")
         else:
             try:
-                queued = await maybe_await(
+                # Typed here: a port's return is `MaybeAwaitable`, which says nothing about what it resolves to.
+                queued: Optional[QueueResult] = await maybe_await(
                     ports.queue(
                         QueueRequest(
                             run_id=s.run_id,
@@ -248,7 +249,7 @@ async def enqueue_for_hand_read(
     resolved = resolve_lane(lane)
     if not resolved or not ports.queue:
         return None
-    queued = await maybe_await(
+    queued: Optional[QueueResult] = await maybe_await(
         ports.queue(
             QueueRequest(
                 run_id=run_id,

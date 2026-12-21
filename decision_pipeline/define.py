@@ -85,6 +85,10 @@ class PipelineSpec:
     trigger: list[str]
     #: Grouping key for the tracer, e.g. `cook-<recipeId>`. Named `group`, not `session`.
     group: Callable[[Any], str]
+    #: Root-trace tags derived from the input, e.g. `kind:<kind>`: what a hand reader filters on to
+    #: find one sort of run. Added to the tags the runtime derives (`pipeline:`, `fact:`, `route:`,
+    #: arms). Never in the version hash, and a `tags` that raises costs the run its tags, not the run.
+    tags: Optional[Callable[[Any], Sequence[str]]] = None
     #: Node id -> node (a dataclass from `types`, or a dict literal).
     nodes: dict[str, Any]
     edges: list[Any]
@@ -271,6 +275,8 @@ def validate_pipeline(spec: Union[PipelineSpec, Mapping[str, Any]]) -> list[str]
         problems.append("no nodes declared")
     if not callable(spec.group):
         problems.append("`group(input)` is required")
+    if spec.tags is not None and not callable(spec.tags):
+        problems.append("`tags` must be a function of the input")
     if not is_schema(spec.input):
         problems.append("`input` must be a schema (a pydantic model, a TypeAdapter, or an object with parse())")
     if not is_schema(spec.output):

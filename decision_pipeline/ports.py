@@ -114,6 +114,8 @@ class DecideResult:
     cost_usd: Optional[float] = None
     #: A batched call gets its own trace; each run records the id and a pro-rata cost.
     batch_trace_id: Optional[str] = None
+    #: Root-trace tags this node earned, e.g. `judge:fallback`.
+    tags: Optional[Sequence[str]] = None
 
 
 DecidePort = Callable[[DecideRequest], MaybeAwaitable]
